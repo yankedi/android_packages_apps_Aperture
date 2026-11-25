@@ -24,6 +24,7 @@ import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
 import android.util.Log
+import android.util.Range
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -56,6 +57,7 @@ import androidx.camera.viewfinder.core.ZoomGestureDetector
 import androidx.cardview.widget.CardView
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
+import androidx.core.util.toRange
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -76,6 +78,7 @@ import coil3.video.VideoFrameDecoder
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.guava.await
@@ -89,7 +92,6 @@ import org.lineageos.aperture.ext.scale
 import org.lineageos.aperture.ext.setColorCorrectionAberrationMode
 import org.lineageos.aperture.ext.setDistortionCorrectionMode
 import org.lineageos.aperture.ext.setEdgeMode
-import org.lineageos.aperture.ext.setFrameRate
 import org.lineageos.aperture.ext.setHotPixelMode
 import org.lineageos.aperture.ext.setNoiseReductionMode
 import org.lineageos.aperture.ext.setPadding
@@ -107,6 +109,7 @@ import org.lineageos.aperture.models.CameraMode
 import org.lineageos.aperture.models.CameraState
 import org.lineageos.aperture.models.Event
 import org.lineageos.aperture.models.FlashMode
+import org.lineageos.aperture.models.FrameRate
 import org.lineageos.aperture.models.GestureAction
 import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
@@ -203,6 +206,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val qrBottomSheetDialog by lazy { QrBottomSheetDialog(this) }
     private val isGoogleLensAvailable by lazy { GoogleLensUtils.isGoogleLensAvailable(this) }
 
+    private var camera2OptionsJob: Job? = null
     private var viewFinderTouchEvent: MotionEvent? = null
     private val gestureDetector by lazy {
         GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
@@ -1476,6 +1480,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         previewBlurView.freeze()
         previewBlurView.isVisible = true
 
+        // Cancel pending Camera2 options job and clear stale interop options before unbind
+        camera2OptionsJob?.cancel()
+        camera2OptionsJob = null
+        viewModel.cameraController.camera2CameraControl?.clearCaptureRequestOptions()
+
         // Unbind previous use cases
         viewModel.cameraController.unbind()
 
@@ -1548,6 +1557,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         )
                         .build()
 
+                viewModel.cameraController.videoCaptureTargetFrameRate = Range(0, 0)
+
                 CameraController.IMAGE_CAPTURE
             }
 
@@ -1594,6 +1605,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         }
                     }
 
+                // Set target frame rate before bindToLifecycle so it is passed in SessionConfiguration
+                viewModel.cameraController.videoCaptureTargetFrameRate =
+                    cameraConfiguration.videoFrameRate?.range?.toRange() ?: Range(0, 0)
+
                 CameraController.VIDEO_CAPTURE
             }
 
@@ -1601,6 +1616,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 viewModel.cameraController.setImageAnalysisAnalyzer(
                     viewModel.cameraExecutor, viewModel.qrImageAnalyzer
                 )
+
+                viewModel.cameraController.videoCaptureTargetFrameRate = Range(0, 0)
 
                 CameraController.IMAGE_ANALYSIS
             }
@@ -1627,7 +1644,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         viewModel.cameraController.bindToLifecycle(this)
 
         // Wait for camera to be ready
-        lifecycleScope.launch {
+        camera2OptionsJob = lifecycleScope.launch {
             viewModel.cameraController.initializationFuture.await()
 
             val camera2CameraControl = viewModel.cameraController.camera2CameraControl ?: run {
@@ -1636,27 +1653,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
 
             val camera2Options = cameraConfiguration.camera2Options
+            val videoStabilizationMode = when (cameraConfiguration) {
+                is CameraConfiguration.Video -> {
+                    val isHighFps = (cameraConfiguration.videoFrameRate?.value ?: 0) >=
+                        FrameRate.FPS_60.value
+                    if (cameraConfiguration.enableVideoStabilization && !isHighFps) {
+                        VideoStabilizationMode.getMode(cameraConfiguration.camera)
+                    } else {
+                        null
+                    }
+                }
+
+                else -> null
+            }
 
             // Set Camera2 CaptureRequest options
             camera2CameraControl.setCaptureRequestOptions(CaptureRequestOptions.Builder()
-                .setFrameRate(
-                    when (cameraConfiguration) {
-                        is CameraConfiguration.Video -> cameraConfiguration.videoFrameRate
-                        else -> null
-                    }
-                )
-                .setVideoStabilizationMode(
-                    when (cameraConfiguration) {
-                        is CameraConfiguration.Video -> when (
-                            cameraConfiguration.enableVideoStabilization
-                        ) {
-                            true -> VideoStabilizationMode.getMode(cameraConfiguration.camera)
-                            false -> null
-                        }
-
-                        else -> null
-                    } ?: VideoStabilizationMode.OFF
-                )
+                .setVideoStabilizationMode(videoStabilizationMode)
                 .setEdgeMode(camera2Options.edgeMode)
                 .setNoiseReductionMode(camera2Options.noiseReductionMode)
                 .setShadingMode(camera2Options.shadingMode)
